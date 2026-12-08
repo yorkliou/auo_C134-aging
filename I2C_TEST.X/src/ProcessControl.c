@@ -30,6 +30,7 @@
 #include "TI69601.h"
 #include "Uart.h"
 #include "Tcon_SPI.h"
+#include "ProcessControl.h"            // RestartRec, ColorState
 /* This section lists the other files that are included in this file.
  */
 
@@ -43,7 +44,43 @@ extern volatile uint32_t g_ms_ticks;
 extern volatile uint32_t current_index;
 uint8_t flash_data[720]; // ????
 uint8_t clean_data[720];
+uint8_t packed;
 extern uint8_t ucReadData[10]; 
+
+// Restart-check records kept in RAM only (not written to flash): cleared at power-on and by ERDC,
+// so "no data" on a cycle that already ran = power was lost. Read with RREC.
+// Layout: cycle 0~239 -> 2 cells each, cycle 240~359 -> 3 cells each (840 cells, 4 bytes each)
+RestartRec restart_rec[REC_ENTRIES];
+RestartRec stby_rec;                // latest STANDBY check only
+
+// Cell of cycle idx, round 0~2. NULL when that round does not exist (stage A round 2, idx >= 360)
+RestartRec* Restart_Rec_Cell(uint16_t idx, uint8_t round)
+{
+    if (idx < REC_STAGE_A_CYCLES) {
+        if (round >= 2U) return NULL;
+        return &restart_rec[idx * 2U + round];
+    }
+    if (idx < REC_TOTAL_CYCLES) {
+        if (round >= 3U) return NULL;
+        return &restart_rec[REC_STAGE_A_CYCLES * 2U + (idx - REC_STAGE_A_CYCLES) * 3U + round];
+    }
+    return NULL;
+}
+
+void Restart_Rec_Clear(void)
+{
+    memset(restart_rec, 0, sizeof(restart_rec));
+    memset(&stby_rec, 0, sizeof(stby_rec));
+}
+
+// Current (A) -> unit 0.1, rounded, 0~254 (0xFF reserved for "no data")
+static uint8_t Current_To_x10(float current)
+{
+    float x10 = current * 10.0f + 0.5f;
+    if (x10 < 0.0f) return 0;
+    if (x10 >= 254.0f) return 254;
+    return (uint8_t)x10;
+}
 
 /* ************************************************************************** */
 /* ************************************************************************** */
@@ -82,17 +119,12 @@ void Save_IBL_IDD_ToFlash(uint16_t index);
 void Flash_Write_U16(uint32_t address, uint16_t data);
 void Write_Power_Fault_To_Flash(void);
 void Write_DP_Error_To_Flash(void);
+uint8_t Read_DP_Error_Filter_DTC(uint8_t pins);
+void Retry_Display_Init_Process(void);
+void Display_Init(void);
+void Check_Current_And_Reset_Display(uint8_t round);
 
-typedef enum {
-    NONE = -1,
-    WHITE,
-    RED,
-    GREEN,
-    BLUE,
-    BLACK,
-    GRAYBAR,
-    COLORBAR
-} ColorState;
+// ColorState comes from ProcessControl.h
 volatile ColorState current_color = BLUE;
 volatile ColorState last_color = NONE;
 #define COLORSTATE_MAX COLORBAR
@@ -137,8 +169,8 @@ void Initialization_code(void)
     //********************************************   
     STBYB_Set();
 
-    
-    SYSTICK_DelayMs(250);
+
+    Delay_Ms_Alive(250);
     I2c_Gen_write_1A_4P_DP(0xC8,0x58,0xA8,0x18,0x23);
  	I2c_Gen_write_1A_1P_DP(0x00,0x20);//Page32
  	I2c_Gen_write_1A_1P_DP(0xFD,0xCC);//Password
@@ -151,19 +183,22 @@ void Panel_InitializeBrightness(void) {
         BRT_Flag = 0;
         TI69601_REG_WRITE_FC3(0x03, (163 * i) / 10); //0x77 0.5mA
         TI69601_BRT_WRITE_ALL_WHITE();
-        SYSTICK_DelayMs(500);
+        Delay_Ms_Alive(500);
     }
 
 
 }
 
-void pattern_switch(bool is_last_switch) {
+// round: 0~2 inside a cycle, REC_ROUND_STBY in STANDBY. The restart check runs on every white pattern.
+void pattern_switch(uint8_t round, bool is_last_switch) {
+    bool checked = false;
 
     // Pattern 1: ?
     show_black_TCON();
-    TI69601_REG_WRITE_FC3(0x03, 0xA3); //0xA3 4.8mA   
+    TI69601_REG_WRITE_FC3(0x03, 0xA3); //0xA3 4.8mA
     PatternCounter = 0;
     while (PatternCounter < 190) {
+        HEARTBEAT();
         //TI69601_BRT_WRITE_WORD(TI69601_CURRENT_U_250306P5, 1);
         if (current_mode == BIST) {
             return;
@@ -175,9 +210,14 @@ void pattern_switch(bool is_last_switch) {
     show_white_TCON();
     PatternCounter = 0;
     while (PatternCounter < 190) {
-        if (is_last_switch && PatternCounter == 180) {
-            Save_IBL_IDD_ToFlash(current_index);
-            Flash_Read_MultiBytes(0x003000, flash_data, 720);
+        HEARTBEAT();
+        // ">=" + checked: PatternCounter stays at 180 for ~10 ms, run the check only once
+        if (!checked && PatternCounter >= 180) {
+            checked = true;
+            if (is_last_switch && round != REC_ROUND_STBY) {
+                Save_IBL_IDD_ToFlash(current_index);
+            }
+            Check_Current_And_Reset_Display(round);  // check current / PG3 / PG1, restart if needed
         }
         if (current_mode == BIST) {
             return;
@@ -190,6 +230,7 @@ void pattern_switch(bool is_last_switch) {
     show_gray128_TCON();
     PatternCounter = 0;
     while (PatternCounter < 190) {
+        HEARTBEAT();
         //TI69601_BRT_WRITE_WORD(TI69601_CURRENT_U_250306P5, 1);
         //current_mode=BIST;
         if (current_mode == BIST) {
@@ -202,6 +243,7 @@ void pattern_switch(bool is_last_switch) {
     show_h_graybar256_TCON();
     PatternCounter = 0;
     while (PatternCounter < 195) {
+        HEARTBEAT();
         //TI69601_BRT_WRITE_WORD(TI69601_CURRENT_U_250306P5, 1);
         if (current_mode == BIST) {
             return;
@@ -212,6 +254,7 @@ void pattern_switch(bool is_last_switch) {
     show_colorbar_vgray256_TCON();
     PatternCounter = 0;
     while (PatternCounter < 190) {
+        HEARTBEAT();
         //TI69601_BRT_WRITE_WORD(TI69601_CURRENT_U_250306P5, 1);
         if (current_mode == BIST) {
             return;
@@ -227,11 +270,11 @@ void First_Cycle(void) {
     STBYB_Set();    
     BRT_Flag = 0;
     SET_TCON_BIST();
-    pattern_switch(false);
+    pattern_switch(0, false);
     if (current_mode == BIST) {
         return;
-    }    
-    pattern_switch(true);
+    }
+    pattern_switch(1, true);
     if (current_mode == BIST) {
         return;
     }
@@ -252,14 +295,17 @@ void First_Cycle(void) {
     //    d=DD_ERROPB_Get();
     //    e=FAULT_Get();
     //    
-    uint8_t packed = GetPinStatus();
-    
+    // DTC pins and DP detail are read back to back, before FAULT retry, so both describe the same moment.
+    // Local copy: Retry_Display_Init_Process() overwrites the global 'packed'.
+    uint8_t dtc = Read_DP_Error_Filter_DTC(GetPinStatus());  // DD_ERROPB error without DP detail -> normal
+    Retry_Display_Init_Process();       //check DTC and reset
+
     ///----------------------------------------DTC??
     //    if(current_index==0)
     //    {
-    //        Flash_Erase_4K(PAGE_BASE_ADDR); 
-    //    }     
-    Flash_Write_Byte(FLASH_ADDR_DATA_START + current_index, packed); //DTC 
+    //        Flash_Erase_4K(PAGE_BASE_ADDR);
+    //    }
+    Flash_Write_Byte(FLASH_ADDR_DATA_START + current_index, dtc); //DTC
     Write_DP_Error_To_Flash();
     Write_Power_Fault_To_Flash();
     current_index++;
@@ -269,6 +315,7 @@ void First_Cycle(void) {
     
     PatternCounter = 0;
     while (PatternCounter < 900) {
+        HEARTBEAT();
         //TI69601_BRT_WRITE_WORD(TI69601_CURRENT_U_250306P5, 1);
         if (current_mode == BIST) {
             return;
@@ -282,24 +329,26 @@ void First_Cycle(void) {
 
 void Second_Cycle(void) {
     BRT_Flag = 0;
-    pattern_switch(false);
+    pattern_switch(0, false);
     if (current_mode == BIST) {
         return;
     }
     All_Gate_ON();
-    pattern_switch(false);
+    pattern_switch(1, false);
     if (current_mode == BIST) {
         return;
     }
     All_Gate_ON();
-    pattern_switch(true);
+    pattern_switch(2, true);
     if (current_mode == BIST) {
         return;
     }
 
-    uint8_t packed = GetPinStatus();
+    // DTC pins and DP detail are read back to back, before FAULT retry, so both describe the same moment
+    uint8_t dtc = Read_DP_Error_Filter_DTC(GetPinStatus());  // DD_ERROPB error without DP detail -> normal
+    Retry_Display_Init_Process();
 
-    Flash_Write_Byte(FLASH_ADDR_DATA_START + current_index, packed); //DTC
+    Flash_Write_Byte(FLASH_ADDR_DATA_START + current_index, dtc); //DTC
     Write_DP_Error_To_Flash();
     Write_Power_Fault_To_Flash();
     current_index++;
@@ -311,8 +360,9 @@ void Second_Cycle(void) {
 
 void bist_mode_loop(void) {
 
-    TI69601_REG_WRITE_FC0TOFC9(0x04,(LED_IC_NO-1),0x00,0x75,0x00,0x00,0x00,0x8F,0x00,0x3E,0x0F,0x81,0x00,0x23,0x42,0x47,0x03,0xFE,0x02,0x20);	//boost	
+    TI69601_REG_WRITE_FC0TOFC9(0x04,(LED_IC_NO-1),0x00,0x75,0x00,0x00,0x00,0x8F,0x00,0x3E,0x0F,0x81,0x00,0x23,0x42,0x47,0x03,0xFE,0x02,0x20);	//boost
     while (current_mode == BIST) {
+        HEARTBEAT();
         BRT_Flag = 0;
         //TI69601_BRT_WRITE_WORD(TI69601_CURRENT_U_C134,1);	 			 		   	
 		//TI69601_REG_WRITE_FC0TOFC9(0x04,(LED_IC_NO-1),0x00,0x77,0x00,0x00,0x03,0x24,0x00,0x3E,0x0F,0x81,0x00,0x23,0x42,0x47,0x03,0xFE,0x02,0x20); //4.2mA
@@ -403,15 +453,19 @@ void Flash_Write_Enable(void) {
     FLASH_CS_Set();
 }
 
+#define FLASH_READY_TIMEOUT_MS  500U     // page program / 4K erase are well below this
+
 void Flash_Wait_Ready(void) {
     uint8_t status;
+    uint32_t start = g_ms_ticks;
 
     do {
         FLASH_CS_Clear();
         SPI_Transfer_Byte(0x05); // Read Status Register
         status = SPI_Transfer_Byte(0x00); // Dummy byte
         FLASH_CS_Set();
-    } while (status & 0x01); // Busy Bit = 1 ? ????
+        HEARTBEAT();       // bounded wait (time-out), keep the mode LED alive
+    } while ((status & 0x01) && ((g_ms_ticks - start) < FLASH_READY_TIMEOUT_MS)); // Busy Bit = 1, give up after time-out
 }
 
 void Flash_Write_Page(uint32_t addr, const uint8_t* data, uint16_t len) {
@@ -630,11 +684,34 @@ void Flash_Write_Current_Record(uint16_t current_index, uint8_t* packed) {
         Flash_Write_Byte(addr + i, packed[i]);
     }
 }
+// Must run before the DTC byte is written; Write_DP_Error_To_Flash() then stores DP_Error[].
+#define DTC_DD_ERROPB_BIT   0x08U
+#define DP_DETAIL_BYTES     7U
+uint8_t Read_DP_Error_Filter_DTC(uint8_t pins)
+{
+    ReadAllMappedRegisters(DP_Error);
+
+    if ((pins & DTC_DD_ERROPB_BIT) == 0U)
+    {
+        bool dp_detail = false;
+        for (uint8_t i = 0; i < DP_DETAIL_BYTES; i++)
+        {
+            if (DP_Error[i] != 0U)
+            {
+                dp_detail = true;
+                break;
+            }
+        }
+        if (!dp_detail)
+        {
+            pins |= DTC_DD_ERROPB_BIT;
+        }
+    }
+    return pins;
+}
+// Store DP_Error[] (already read by Read_DP_Error_Filter_DTC or the caller) for this cycle
 void Write_DP_Error_To_Flash(void) {
 
-//     ???????? 8 bytes
-    ReadAllMappedRegisters(DP_Error);
-    
     Flash_Write_Current_Record(current_index, DP_Error);
 
     
@@ -656,25 +733,23 @@ void Generic_Read_RTQ6749(uint8_t ucCommand, uint8_t ucDataNumber)
     }
 
     // === ????????? D6 ?? FF,00 ===
+    // On time-out ucReadData stays 0 and the cycle goes on
     txBuffer[0] = 0xFF;
     txBuffer[1] = 0x00;
-    while (!SERCOM5_I2C_Write(slaveAddrWrite, txBuffer, 2)) {
-        // ?? LED debug ? timeout
+    if (!I2C_WriteBlocking(slaveAddrWrite, txBuffer, 2)) {
+        return;
     }
-    while (SERCOM5_I2C_IsBusy()) {}
 
     // === ????? command ===
     txBuffer[0] = ucCommand & 0xFF;
-    while (!SERCOM5_I2C_Write(slaveAddrWrite, txBuffer, 1)) {
-        // ?? bus ??
+    if (!I2C_WriteBlocking(slaveAddrWrite, txBuffer, 1)) {
+        return;
     }
-    while (SERCOM5_I2C_IsBusy()) {}
 
     // === ????????? ucDataNumber bytes ===
-    while (!SERCOM5_I2C_Read(slaveAddrRead, ucReadData, ucDataNumber)) {
-        // ????
+    if (!I2C_ReadBlocking(slaveAddrRead, ucReadData, ucDataNumber)) {
+        return;
     }
-    while (SERCOM5_I2C_IsBusy()) {}
 
     SYSTICK_DelayMs(10); // ?????????
 }
@@ -711,8 +786,139 @@ uint8_t Read_PF_Results(void)
     RESX_Set();
     TP_GRB_Set();
     STBYB_Set();
-    SYSTICK_DelayMs(500);
+    Delay_Ms_Alive(500);
  }
+ void Display_Init(void)
+{
+    //----------------------------------------Pins low first (same state as power on reset)
+    TCON_GRB_Clear();
+    RESX_Clear();
+    STBYB_Clear();
+    TP_GRB_Clear();
+
+    TCON_CS_Set();
+
+    //----------------------------------------Power
+    BL_VDD1_Set();
+    BL_VDD2_Set();
+    TCON_VDD_Set();
+    SYSTICK_DelayMs(10);
+
+    //----------------------------------------BL
+
+    TI69601_SET_CHIP(0x00, 0x00);
+    TI69601_REG_WRITE_FC0TOFC10(0x04, (LED_IC_NO - 1), 0x00, 0x55, 0x00, 0x00, 0x01, 0x00, 0x00, 0x3E, 0x1F, 0x81, 0x00, 0x23, 0x42, 0x47, 0x03, 0xFE, 0x02, 0x60, 0x00, 0x30);//01/22
+
+    TI69601_BRT_WRITE_ALL_BLACK();
+    TI69601_BRT_WRITE_ALL_BLACK();
+
+    TI69601_REG_WRITE_FC9(0x00, 0x00, 0x00, 0x0B, 0x62, 0x60); //Phase shifter mode#4 (00-11)
+    TI69601_REG_WRITE_FC9(0x00, 0x0B, 0x00, 0x17, 0x42, 0x60); //Phase shifter mode#3 (12-23)
+    TI69601_REG_WRITE_FC9(0x00, 0x17, 0x00, 0x23, 0x22, 0x60); //Phase shifter mode#2 (24-35)
+
+    TI69601_REG_WRITE_FC3(0x03, 0xA3); //0xA3 4.8mA
+
+    BRT_Flag = 0;
+    TI69601_BRT_WRITE_WORD(TI69601_CURRENT_U_C134, 1);
+
+     //----------------------------------------PowerOnSeq
+    PowerOn_Seq();
+    // TCON_VDD was power-cycled: I2C pull-ups dropped with it, start SERCOM5 from a clean IDLE state
+    I2C_BusReset();
+}
+void Retry_Display_Init_Process(void)
+{
+    // ???????
+    packed = GetPinStatus();
+
+    // ????????????
+    for (int i = 0; i < 3; i++)
+    {
+        // ?? D ?? (bit 4) ??? 1
+        // (packed & 0x10) ?????? 0??? bit 4 ? 1
+        if ((packed & 0x10) != 0)
+        {
+            // D ???? 1???????
+            return;
+        }
+
+        // D ???? 0???????? Delay 1 ?
+        Delay_Ms_Alive(3000);
+
+        // ??????? Initial Code
+        Display_Init();
+
+        // ?????????????????
+        packed = GetPinStatus();
+
+        if(current_index >= 240 && current_index < 360)   // stage B, same range as main.c
+        {
+              STBYB_Set();
+        }
+    }
+}
+void Check_Current_And_Reset_Display(uint8_t round)
+{
+    uint16_t imonValue;
+    float imon_voltage;
+    float temp_IBL;
+    // STANDBY keeps only the latest check; a cycle round has its own cell (NULL = not recorded)
+    RestartRec* rec = (round == REC_ROUND_STBY) ? &stby_rec
+                                                : Restart_Rec_Cell((uint16_t)current_index, round);
+
+    // ????????? 3 ?
+    for (int i = 0; i < 3; i++)
+    {
+        // 1. ?? ADC ????? (IMON_Analog)
+        imonValue = ReadADC(ADC_POSINPUT_AIN7);
+        imon_voltage = imonValue * 3.3f / 4096.0f;
+
+        // ???? (????)
+        temp_IBL = imon_voltage * 1000000.0f / 2100.0f / 246.0f;
+        bool ocp_high = (BL_OCP_Get() != 0U);   // PG3: VLED eFuse U20 (TPS259804)
+        uint8_t ocp_rec = ocp_high ? 1 : 2;
+        bool pg1_high = (PG1_Get() != 0U);      // PG1: 3.3V eFuse U9 (TPS259474), BL IC / TCON supply
+        uint8_t pg1_rec = pg1_high ? 1 : 2;
+
+        // Record the first judged IBL (x10, rounded), PG3 and PG1 (state before any restart)
+        if (i == 0 && rec != NULL)
+        {
+            rec->ibl = Current_To_x10(temp_IBL);
+            rec->pg3 = ocp_rec;
+            rec->pg1 = pg1_rec;
+            rec->rst = 0;
+        }
+
+        // 2. Restart if any fails: IBL < 1.0A, BL_OCP (PG3) low, or PG1 low
+        //    (power-cycling BL_VDD1/2 and TCON_VDD below also releases both eFuse latches)
+        if (temp_IBL >= 1.0f && ocp_high && pg1_high)
+        {
+            return;
+        }
+
+        // --- ??? < 1.0f??????????? ---
+        if (rec != NULL) rec->rst++;
+
+        // ??????/?????????????
+        BL_VDD1_Clear();
+        BL_VDD2_Clear();
+        TCON_VDD_Clear();
+
+        // ?? 3 ??????????
+        Delay_Ms_Alive(3000);
+
+        // ??????????
+        Display_Init();
+        STBYB_Set();
+
+        // C134 TCON is not in BIST after power on, enter BIST and show black (same as C169 Display_Init)
+        SET_TCON_BIST();
+        show_black_TCON();
+
+        Delay_Ms_Alive(1000);
+        // ???????????? ADC ?? temp_IBL ????
+    }
+}
 
 
 

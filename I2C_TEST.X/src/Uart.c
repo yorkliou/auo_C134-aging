@@ -97,6 +97,7 @@ void Handle_GDTC(CommandSource src);
 void Handle_CKPC(CommandSource src);
 void Handle_DLCR(CommandSource src);
 void Handle_DLER(CommandSource src);
+void Handle_RREC(CommandSource src);
 uint16_t BuildDLDRFrame(const char* prefix, const uint8_t* data, uint16_t data_len, uint8_t* out_frame, uint16_t max_len);
 int BuildUARTHexString(const char prefix[4],const char* data,char* out_str,uint16_t max_len);
 char* ExtractBetweenFirstTwoCommas(const char* input);
@@ -143,7 +144,8 @@ const CommandMap commandTable[] = {
     {"ERDC", Handle_ERDC},
     {"CKPC", Handle_CKPC},
     {"DLCR", Handle_DLCR},
-    {"DLER", Handle_DLER}
+    {"DLER", Handle_DLER},
+    {"RREC", Handle_RREC}
 };
 
 #define COMMAND_COUNT (sizeof(commandTable)/sizeof(commandTable[0]))
@@ -207,7 +209,8 @@ void Handle_CKAV(CommandSource src)     //??????
 {
     char uart_str[256];
     //const char* data = "BMW_C169_Y1.0.0";
-    const char* data = "BMW_C134_Y1.1.0";
+    //const char* data = "BMW_C134_Y1.2.1";//Add current too low recover
+    const char* data = "BMW_C134_Y1.3.0";//sync C169 Y1.5.2: I2C timeout, LED heartbeat, PG3/PG1 check, RREC, DP detail filter. See CHANGELOG.md
     int len = BuildUARTHexString("CKAV", data, uart_str, sizeof(uart_str));
     if (src == SRC_WIRELESS) {
         SERCOM1_USART_Write( uart_str, len );
@@ -392,7 +395,8 @@ void Handle_ERDC(CommandSource src)      //????DTC
     Flash_Erase_4K(FLASH_ADDR_POWER_FAULT); //POWER_FAULT
 //    Flash_Read_MultiBytes(0x000000, flash_data, 360);
     current_index = 0;
-     
+    Restart_Rec_Clear();
+
     char uart_str[256];
     const char* data = "";
     int len = BuildUARTHexString("ERDC", data, uart_str, sizeof(uart_str));
@@ -400,6 +404,69 @@ void Handle_ERDC(CommandSource src)      //????DTC
         SERCOM1_USART_Write( uart_str, len );
     } else if (src == SRC_WIRED) {
         SERCOM2_USART_Write( uart_str, len );
+    }
+}
+// RREC,n (n = 1~8): restart-check record (RAM only), 45 cycles per page, plain text, no conversion needed.
+// "RREC,OK00,PAGE=6/8,IDX=243"
+// "226  3.3 H H 0  3.3 H H 0"              <- cycle 1~240: R1 R2
+// "241  3.3 H H 0  3.3 H H 0  3.3 H H 0"   <- cycle 241~360: R1 R2 R3
+// "STBY  3.3 H H 0"                         <- latest STANDBY check
+// Cell = IBL(A)  PG3  PG1  RST : PG3 = VLED eFuse, PG1 = 3.3V eFuse (H normal / L protection tripped),
+// RST = restarts done in that check (0~3). "-" = no data (not run yet, or RAM cleared by power loss / ERDC).
+// Cycle number is 1-based (cycle 1 = current_index 0). One page < 2 KB (LoRa limit ~2800 bytes).
+#define RREC_PAGES            8U
+#define RREC_CYCLES_PER_PAGE  45U
+
+static char Pin_Rec_Char(uint8_t v)
+{
+    return (v == 1U) ? 'H' : (v == 2U) ? 'L' : '-';
+}
+
+static int Rrec_Cell(char* buf, size_t max, const RestartRec* c)
+{
+    if (c->pg3 == 0U) {                             // pg3 is never 0 once the check ran
+        return snprintf(buf, max, "     - - - -");
+    }
+    return snprintf(buf, max, "  %2u.%u %c %c %u", c->ibl / 10U, c->ibl % 10U,
+                    Pin_Rec_Char(c->pg3), Pin_Rec_Char(c->pg1), c->rst);
+}
+
+void Handle_RREC(CommandSource src)
+{
+    uint8_t page = 1;
+    char ch = (char)usart_accum_buffer[5];          // "RREC,3"
+    if (ch >= '1' && ch <= ('0' + RREC_PAGES)) {
+        page = (uint8_t)(ch - '0');
+    }
+
+    size_t max = sizeof(uart_frame);
+    int pos = snprintf(uart_frame, max, "RREC,OK00,PAGE=%u/%u,IDX=%u\r\n",
+                       page, RREC_PAGES, (unsigned)current_index);
+
+    uint16_t first = (uint16_t)((page - 1U) * RREC_CYCLES_PER_PAGE);
+    for (uint16_t idx = first; idx < first + RREC_CYCLES_PER_PAGE && idx < REC_TOTAL_CYCLES; idx++) {
+        if (pos >= (int)max) break;
+        pos += snprintf(&uart_frame[pos], max - pos, "%03u", idx + 1U);
+        for (uint8_t r = 0; r < 3U; r++) {
+            const RestartRec* c = Restart_Rec_Cell(idx, r);
+            if (c == NULL) break;                   // cycle 1~240 has only R1 R2
+            if (pos >= (int)max) break;
+            pos += Rrec_Cell(&uart_frame[pos], max - pos, c);
+        }
+        if (pos < (int)max) pos += snprintf(&uart_frame[pos], max - pos, "\r\n");
+    }
+    if (pos < (int)max) {
+        pos += snprintf(&uart_frame[pos], max - pos, "STBY");
+        if (pos < (int)max) pos += Rrec_Cell(&uart_frame[pos], max - pos, &stby_rec);
+        if (pos < (int)max) pos += snprintf(&uart_frame[pos], max - pos, "\r\n");
+    }
+    if (pos > (int)max) pos = max;
+
+    // uart_frame is global: USART write is interrupt driven, buffer must stay valid after return
+    if (src == SRC_WIRELESS) {
+        SERCOM1_USART_Write((uint8_t*)uart_frame, pos);
+    } else if (src == SRC_WIRED) {
+        SERCOM2_USART_Write((uint8_t*)uart_frame, pos);
     }
 }
 uint8_t CalculateChecksum(const uint8_t* data, uint16_t len)

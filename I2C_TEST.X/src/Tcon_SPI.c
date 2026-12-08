@@ -242,9 +242,9 @@ uint8_t ReadMappedByte(uint32_t address)
             result = regVal & 0x07; // 3-bit
             break;
 
-        case 0x5000215C: // Bit[29]
-            result = (regVal >> 29) & 0x01;
-            break;
+//        case 0x5000215C: // Bit[29]  wrong address, LOCK LVDS is 0x5000225C Bit[29], see ReadMappedBit()
+//            result = (regVal >> 29) & 0x01;
+//            break;
 
         case 0x50002258: // Bit[24,20,16,13,12,11,10,8]
             result = (((regVal >> 24) & 0x01) << 7) |
@@ -287,13 +287,26 @@ uint8_t ReadMappedByte(uint32_t address)
 
     return result;
 }
+// Read one bit of a 32-bit TP SPI register, returns 0 or 1
+static uint8_t ReadMappedBit(uint32_t address, uint8_t bit)
+{
+    uint32_t regVal;
+
+    Generic_Read_TP_word_mode(address, 4);
+    regVal = ((uint32_t)ucReadData[3] << 24) |
+             ((uint32_t)ucReadData[2] << 16) |
+             ((uint32_t)ucReadData[1] << 8)  |
+             ((uint32_t)ucReadData[0]);
+    return (uint8_t)((regVal >> bit) & 0x01U);
+}
 void ReadAllMappedRegisters(uint8_t result[8])
 {
     memset(result, 0, 8);
-    
+
     result[0] = ReadMappedByte(0x50002188); // Bit[21..16]
     result[1] = ReadMappedByte(0x5000218C); // Bit[2..0]
-    result[2] = ReadMappedByte(0x5000215C); // Bit[29]
+    // LOCK DETECTION IN LVDS = 0x5000225C Bit[29] (RD ASIL doc); 0x5000215C was a wrong address
+    result[2] = ReadMappedBit(0x5000225C, 29);
     result[3] = ReadMappedByte(0x50002258); // Bit[24,20,16,13,12,11,10,8]
     result[4] = ReadMappedByte(0x50002264); // Bit[31..25]
     result[5] = ReadMappedByte(0x50002268); // Bit[4..0]

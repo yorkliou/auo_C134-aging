@@ -41,6 +41,25 @@ extern const uint16_t TI69601_CURRENT_U_C134[672];
 extern uint8_t DP_Error[8];
 extern uint8_t Power_Fault[1];
 
+// Main-loop heartbeat: the mode LED blinks only while this keeps changing (see TC4_TimerExpired),
+// a steady LED means the main program is stuck. Long waits must call HEARTBEAT() or Delay_Ms_Alive().
+extern volatile uint32_t main_heartbeat;
+#define HEARTBEAT()  (main_heartbeat++)
+void Delay_Ms_Alive(uint32_t ms);
+
+// PG1 = TPS259474 (3.3V eFuse U9, M3V3_OUT -> TCON / BL IC) Power Good on PA04.
+// Not set up by MCC: PG1_InputInit() must run once at start-up (input + input buffer).
+// High = M3V3_OUT >= 3.135V, Low = eFuse off / latched / output low
+#define PG1_InputInit()  do { PORT_REGS->GROUP[0].PORT_DIRCLR = ((uint32_t)1U << 4U); \
+                              PORT_REGS->GROUP[0].PORT_PINCFG[4] = PORT_PINCFG_INEN_Msk; } while (0)
+#define PG1_Get()        (((PORT_REGS->GROUP[0].PORT_IN >> 4U)) & 0x01U)
+
+// PG3 (BL_OCP) = TPS259804 (VLED eFuse U20) Power Good on PC05, same pin as C169.
+// C169 sets this pin up in MCC; C134 MCC does not, so BL_OCP_InputInit() must run once at start-up.
+#define BL_OCP_InputInit()  do { PORT_REGS->GROUP[2].PORT_DIRCLR = ((uint32_t)1U << 5U); \
+                                 PORT_REGS->GROUP[2].PORT_PINCFG[5] = PORT_PINCFG_INEN_Msk; } while (0)
+#define BL_OCP_Get()        (((PORT_REGS->GROUP[2].PORT_IN >> 5U)) & 0x01U)
+
 #define FLASH_ADDR_DATA_START     0x000000
 #define FLASH_ADDR_SN_START       0x001000
 #define FLASH_ADDR_COUNT_START    0x002000

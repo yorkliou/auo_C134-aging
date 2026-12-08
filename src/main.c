@@ -53,6 +53,18 @@ volatile bool i2c_transfer_done_flag = true; // ????
 volatile bool Counter_Flag = true; // ????
 volatile uint32_t PatternCounter=0;
 volatile uint32_t g_ms_ticks = 0;
+volatile uint32_t main_heartbeat = 0;   // see global.h, read by TC4_TimerExpired()
+
+// SYSTICK delay in 20ms steps so the mode LED keeps blinking during long waits
+void Delay_Ms_Alive(uint32_t ms)
+{
+    while (ms > 0U) {
+        uint32_t step = (ms > 20U) ? 20U : ms;
+        SYSTICK_DelayMs(step);
+        HEARTBEAT();
+        ms -= step;
+    }
+}
 extern uint8_t flash_data[360];
 typedef enum {
     AGING,
@@ -79,23 +91,29 @@ void TC3_TimerExpired(TC_TIMER_STATUS status, uintptr_t context) {//PATTERN SWIT
 }
 void TC4_TimerExpired(TC_TIMER_STATUS status, uintptr_t context) {
     if (status & TC_INTFLAG_OVF_Msk) {
+        // Blink the mode LED only if the main program made progress since the last tick (~190ms);
+        // otherwise hold it on: steady LED = main program stuck, the LED still shows the mode
+        static uint32_t last_heartbeat = 0;
+        bool alive = (main_heartbeat != last_heartbeat);
+        last_heartbeat = main_heartbeat;
+
         // ???????????? LED
         switch (current_mode)
         {
             case AGING:
-                LED1_Toggle();
+                if (alive) LED1_Toggle(); else LED1_Set();
                 LED2_Clear();
                 LED3_Clear();
                 break;
 
             case BIST:
-                LED2_Toggle();
+                if (alive) LED2_Toggle(); else LED2_Set();
                 LED1_Clear();
                 LED3_Clear();
                 break;
 
             case STANDBY:
-                LED3_Toggle();
+                if (alive) LED3_Toggle(); else LED3_Set();
                 LED1_Clear();
                 LED2_Clear();
                 break;
@@ -175,6 +193,9 @@ int main(void) {
     ADC0_Enable();
     SYSTICK_TimerStart();
     SERCOM5_I2C_CallbackRegister(i2c_transfer_done, (uintptr_t) NULL);
+    I2C_EnableHwTimeout();
+    PG1_InputInit();                  // PA04 = 3.3V eFuse PG1, used by the restart check
+    BL_OCP_InputInit();               // PC05 = VLED eFuse PG3, used by the restart check
     SERCOM2_USART_ReadCallbackRegister( USART2_Receive, (uintptr_t )NULL );
     SERCOM2_USART_WriteCallbackRegister( USART2_Transmit, (uintptr_t )NULL );
     SERCOM2_USART_Read( &usart_byte, 1);
@@ -229,7 +250,7 @@ int main(void) {
     //---------------------------------------- Initial para
     Load_CurrentIndex();
     
-    Generic_Read_TP_word_mode(0x200056A0,5);
+    //Generic_Read_TP_word_mode(0x200056A0,5); TDDI FW
 //    als_init();
 //    als_id_check();
 //    als_data_read();
@@ -244,12 +265,15 @@ int main(void) {
     while (true) {
         /* Maintain state machines of all polled MPLAB Harmony modules. */
         SYS_Tasks();
+        HEARTBEAT();
         //    uint8_t id[3];
-        //    Flash_Read_JEDEC_ID(id); // ? JEDEC ID        
+        //    Flash_Read_JEDEC_ID(id); // ? JEDEC ID
         switch (current_mode) {
             case AGING:
-                if(current_index<241)
-                {                
+                // 360 cycles: index 0~239 = stage A (240), 240~359 = stage B (120), >= 360 = STANDBY
+                // (was <241 / 241~360: stage A ran 241 cycles, total 361, last cycle beyond the 360 records)
+                if(current_index < 240)
+                {
 //                    uint32_t start = GetTimeMs();
                     First_Cycle();
 //                    uint32_t end = GetTimeMs();
@@ -258,20 +282,20 @@ int main(void) {
 //                    LED2_Toggle();
                     
                 }
-                else if(current_index>240 && current_index <= 360)
+                else if(current_index >= 240 && current_index < 360)
                 {
-                    if(current_index==241)
+                    if(current_index == 240)
                     {
                         //Initialization_code();
-                        STBYB_Set(); 
+                        STBYB_Set();
                         TI69601_REG_WRITE_FC3(0x03, 0xA3);
-                        SYSTICK_DelayMs(200);
-                    }         
+                        Delay_Ms_Alive(200);
+                    }
                     SET_TCON_BIST();
                     Second_Cycle();
                     LEAVE_TCON_BIST();
                 }
-                else if(current_index>360)
+                else if(current_index >= 360)
                 {
                     current_mode = STANDBY;
                 }                                   
@@ -279,8 +303,8 @@ int main(void) {
 
             case BIST:
                 STBYB_Set();
-                SYSTICK_DelayMs(200); 
-                All_Gate_ON();    
+                Delay_Ms_Alive(200);
+                All_Gate_ON();
                 SET_TCON_BIST();
                 show_blue_TCON();
                 TI69601_REG_WRITE_FC3(0x03, 0xA3); //0xA3 4.8mA   ;           
@@ -291,8 +315,8 @@ int main(void) {
 
             case STANDBY:
                 
-                SET_TCON_BIST();  
-                pattern_switch(false);
+                SET_TCON_BIST();
+                pattern_switch(REC_ROUND_STBY, false);   // restart check on the white pattern
                 LEAVE_TCON_BIST();
                 break;
         }

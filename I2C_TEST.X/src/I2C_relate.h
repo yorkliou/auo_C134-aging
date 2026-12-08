@@ -29,7 +29,8 @@
  */
 
 /* TODO:  Include other files here if needed. */
-#include <stdint.h> 
+#include <stdint.h>
+#include <stdbool.h>
 
 /* Provide C++ Compatibility */
 #ifdef __cplusplus
@@ -92,12 +93,19 @@ extern "C" {
     @Description
     ?? I2C ???? register?parameter?CRC ????
     */
-    void I2c_Gen_write_1A_1P_TCON(unsigned int reg, unsigned char length, unsigned char parameter1);
+    bool I2c_Gen_write_1A_1P_TCON(unsigned int reg, unsigned char length, unsigned char parameter1);
     void SET_TCON_BIST();
     void LEAVE_TCON_BIST();
     void show_white_TCON();
-    void I2c_Gen_write_1A_1P_DP(uint8_t reg, uint8_t parameter1);
-    void I2c_Gen_write_1A_4P_DP(uint8_t reg,uint8_t parameter1,uint8_t parameter2,uint8_t parameter3,uint8_t parameter4);
+    bool I2c_Gen_write_1A_1P_DP(uint8_t reg, uint8_t parameter1);
+    bool I2c_Gen_write_1A_4P_DP(uint8_t reg,uint8_t parameter1,uint8_t parameter2,uint8_t parameter3,uint8_t parameter4);
+
+    // I2C with time-out: false = not started or timed out (SERCOM5 is re-initialized on time-out)
+    extern volatile uint16_t i2c_timeout_count;
+    void I2C_EnableHwTimeout(void);
+    void I2C_BusReset(void);
+    bool I2C_WriteBlocking(uint16_t addr, uint8_t* data, uint32_t len);
+    bool I2C_ReadBlocking(uint16_t addr, uint8_t* data, uint32_t len);
     void show_red_TCON();
     void show_green_TCON() ;
     void show_blue_TCON();

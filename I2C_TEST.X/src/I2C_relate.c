@@ -25,6 +25,97 @@
 #include <stdint.h>
 #include <stdbool.h>
 extern volatile bool i2c_transfer_done_flag;
+extern volatile uint32_t g_ms_ticks;            // TC3 tick, ~1ms
+extern volatile uint32_t main_heartbeat;        // see global.h
+
+#define I2C_TIMEOUT_MS  50U                      // one transfer takes < 1ms, 50ms means the bus is stuck
+
+volatile uint16_t i2c_timeout_count = 0;         // I2C waits that timed out (bus reset done each time)
+
+// SERCOM5 hardware time-outs (CTRLA is enable-protected, so disable first):
+// INACTOUT: bus inactive ~205us -> BUSSTATE back to IDLE
+// LOWTOUTEN: SCL held low 25~35ms -> bus error, clock released
+void I2C_EnableHwTimeout(void)
+{
+    SERCOM5_REGS->I2CM.SERCOM_CTRLA &= ~SERCOM_I2CM_CTRLA_ENABLE_Msk;
+    while ((SERCOM5_REGS->I2CM.SERCOM_SYNCBUSY) != 0U) {}
+
+    SERCOM5_REGS->I2CM.SERCOM_CTRLA |= SERCOM_I2CM_CTRLA_INACTOUT(SERCOM_I2CM_CTRLA_INACTOUT_205US_Val)
+                                     | SERCOM_I2CM_CTRLA_LOWTOUTEN_Msk;
+    SERCOM5_REGS->I2CM.SERCOM_CTRLA |= SERCOM_I2CM_CTRLA_ENABLE_Msk;
+    while ((SERCOM5_REGS->I2CM.SERCOM_SYNCBUSY) != 0U) {}
+
+    // Bus state is unknown after enable, same as SERCOM5_I2C_Initialize()
+    SERCOM5_REGS->I2CM.SERCOM_STATUS = (uint16_t)SERCOM_I2CM_STATUS_BUSSTATE(0x01UL);
+    while ((SERCOM5_REGS->I2CM.SERCOM_SYNCBUSY) != 0U) {}
+}
+
+// Re-initialize SERCOM5: clears a stuck BUSY (software state or BUSSTATE)
+void I2C_BusReset(void)
+{
+    SERCOM5_I2C_Initialize();       // callback registration is kept
+    I2C_EnableHwTimeout();
+    i2c_transfer_done_flag = true;
+}
+
+static void I2C_Timeout(void)
+{
+    if (i2c_timeout_count < 0xFFFF) i2c_timeout_count++;
+    I2C_BusReset();
+    main_heartbeat++;               // recovered: the program keeps going, so the mode LED keeps blinking
+}
+
+// Wait until the previous transfer's callback has fired
+static bool I2C_WaitDone(void)
+{
+    uint32_t start = g_ms_ticks;
+    while (!i2c_transfer_done_flag) {
+        if ((g_ms_ticks - start) > I2C_TIMEOUT_MS) {
+            I2C_Timeout();
+            return false;
+        }
+    }
+    return true;
+}
+
+// Wait until both the PLIB state and the hardware BUSSTATE are IDLE
+static bool I2C_WaitIdle(void)
+{
+    uint32_t start = g_ms_ticks;
+    while (SERCOM5_I2C_IsBusy()) {
+        if ((g_ms_ticks - start) > I2C_TIMEOUT_MS) {
+            I2C_Timeout();
+            return false;
+        }
+    }
+    return true;
+}
+
+// Start a transfer and wait for it to finish; false = not started or timed out
+static bool I2C_Transfer(uint16_t addr, uint8_t* data, uint32_t len, bool is_read)
+{
+    if (!I2C_WaitDone() || !I2C_WaitIdle()) {
+        return false;
+    }
+    i2c_transfer_done_flag = false;
+    bool started = is_read ? SERCOM5_I2C_Read(addr, data, len)
+                           : SERCOM5_I2C_Write(addr, data, len);
+    if (!started) {
+        i2c_transfer_done_flag = true;
+        return false;
+    }
+    return I2C_WaitDone();
+}
+
+bool I2C_WriteBlocking(uint16_t addr, uint8_t* data, uint32_t len)
+{
+    return I2C_Transfer(addr, data, len, false);
+}
+
+bool I2C_ReadBlocking(uint16_t addr, uint8_t* data, uint32_t len)
+{
+    return I2C_Transfer(addr, data, len, true);
+}
 
 /* This section lists the other files that are included in this file.
  */
@@ -171,7 +262,7 @@ uint8_t CAL_CRC8(uint8_t* pu8_data, uint8_t data_length) {
     return crcOutput;
 }
 
-void I2c_Gen_write_1A_1P_TCON(unsigned int reg, unsigned char length, unsigned char parameter1) {
+bool I2c_Gen_write_1A_1P_TCON(unsigned int reg, unsigned char length, unsigned char parameter1) {
 
     sbuffer[0] = 0xC2; // slave addr (0x61 << 1 | 0)
     sbuffer[1] = (reg >> 8) & 0xFF;
@@ -180,25 +271,8 @@ void I2c_Gen_write_1A_1P_TCON(unsigned int reg, unsigned char length, unsigned c
     sbuffer[4] = parameter1;
     crcOutput = CAL_CRC8(sbuffer, 5);
     sbuffer[5] = crcOutput;
-    
-    
-    // ???????
-    while (!i2c_transfer_done_flag);
-   
-    i2c_transfer_done_flag = false;
 
-    while (SERCOM5_I2C_IsBusy());
-    
-    SERCOM5_I2C_Write(0x61, &sbuffer[1], 5);
-    
-    
-    // ????????
-    while (!i2c_transfer_done_flag)
-    {
-//        SYSTICK_DelayMs(100);
-//        LED1_Toggle();
-    }
-
+    return I2C_WriteBlocking(0x61, &sbuffer[1], 5);
 }
 
 void SET_TCON_BIST() {
@@ -253,7 +327,7 @@ void show_h_graybar16_TCON()
     I2c_Gen_write_1A_1P_TCON(0x0580,0,0x0B);	
 }
 
-void I2c_Gen_write_1A_4P_DP(uint8_t reg, uint8_t parameter1, uint8_t parameter2, uint8_t parameter3, uint8_t parameter4) {
+bool I2c_Gen_write_1A_4P_DP(uint8_t reg, uint8_t parameter1, uint8_t parameter2, uint8_t parameter3, uint8_t parameter4) {
     uint8_t txBuffer[6];
 
     // ????????
@@ -265,38 +339,18 @@ void I2c_Gen_write_1A_4P_DP(uint8_t reg, uint8_t parameter1, uint8_t parameter2,
     txBuffer[5] = parameter4; // ??4
 
     // ?? 6 byte ??? I2C Slave Address 0x60
-    while (!SERCOM5_I2C_Write(0x60, txBuffer, 6)) // 0x60 ? 7-bit ??
-    {
-       // LED3_Toggle();
-    }
-
-    // ??????
-    while (SERCOM5_I2C_IsBusy()) {
-        // ???? I2C bus ??
-        //LED1_Toggle();
-    }
+    return I2C_WriteBlocking(0x60, txBuffer, 6);
 }
 
-void I2c_Gen_write_1A_1P_DP(uint8_t reg, uint8_t parameter1) {
+bool I2c_Gen_write_1A_1P_DP(uint8_t reg, uint8_t parameter1) {
     uint8_t txBuffer[3];
 
     txBuffer[0] = reg;
     txBuffer[1] = 0x00;
     txBuffer[2] = parameter1;
 
-    // ???????
-    while (!i2c_transfer_done_flag);
-
-    i2c_transfer_done_flag = false;
-
-    // ?? I2C bus ??
-    while (SERCOM5_I2C_IsBusy());
-
     // ????? Slave Address 0x60 (????0xC0)
-    SERCOM5_I2C_Write(0x60, txBuffer, 3);
-
-    // ????????
-    while (!i2c_transfer_done_flag);
+    return I2C_WriteBlocking(0x60, txBuffer, 3);
 }
 void All_Gate_ON(void)
 {
@@ -314,27 +368,19 @@ void Generic_Read_TCON(uint16_t ucCommand, uint8_t ucDataNumber) {
     tx_buf[1] = (uint8_t)(ucCommand & 0xFF);        // ucCommand ??
     tx_buf[2] = 0x00;                               // ????? IC_I2cSent(0x00)
 
-    // ???????
-    while (SERCOM5_I2C_IsBusy());
-
     // --- ???????????? ---
     // ???? 0x61?Microchip ??????? 0xC2 (????)
-    i2c_transfer_done_flag = false;
-    SERCOM5_I2C_Write(0x61, tx_buf, 3);
-    
-    // ??????? Stop
-    while (!i2c_transfer_done_flag);
+    // On time-out ucTconReadData keeps its old value and the caller goes on
+    if (!I2C_WriteBlocking(0x61, tx_buf, 3)) {
+        return;
+    }
 
     // ????? delay(10)
-    SYSTICK_DelayMs(1); 
+    SYSTICK_DelayMs(1);
 
     // --- ??????? Start ????? ---
     // ???? 0x61?Microchip ??????? 0xC3 (????)
-    i2c_transfer_done_flag = false;
-    SERCOM5_I2C_Read(0x61, ucTconReadData, ucDataNumber);
-    
-    // ??????? Stop
-    while (!i2c_transfer_done_flag);
+    I2C_ReadBlocking(0x61, ucTconReadData, ucDataNumber);
 }
 
 

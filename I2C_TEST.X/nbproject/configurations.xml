@@ -162,18 +162,18 @@
                      projectFiles="true">
         <logicalFolder name="components" displayName="components" projectFiles="true">
           <itemPath>I2C_TEST_default/components/adc0.yml</itemPath>
-          <itemPath>I2C_TEST_default/components/evsys.yml</itemPath>
-          <itemPath>I2C_TEST_default/components/cmsis.yml</itemPath>
           <itemPath>I2C_TEST_default/components/core.yml</itemPath>
-          <itemPath>I2C_TEST_default/components/dfp.yml</itemPath>
-          <itemPath>I2C_TEST_default/components/tc3.yml</itemPath>
-          <itemPath>I2C_TEST_default/components/sercom2.yml</itemPath>
-          <itemPath>I2C_TEST_default/components/tc5.yml</itemPath>
           <itemPath>I2C_TEST_default/components/sercom1.yml</itemPath>
-          <itemPath>I2C_TEST_default/components/nvmctrl.yml</itemPath>
+          <itemPath>I2C_TEST_default/components/tc5.yml</itemPath>
+          <itemPath>I2C_TEST_default/components/tc3.yml</itemPath>
+          <itemPath>I2C_TEST_default/components/cmsis.yml</itemPath>
+          <itemPath>I2C_TEST_default/components/evsys.yml</itemPath>
+          <itemPath>I2C_TEST_default/components/dfp.yml</itemPath>
           <itemPath>I2C_TEST_default/components/tc4.yml</itemPath>
-          <itemPath>I2C_TEST_default/components/sercom5.yml</itemPath>
+          <itemPath>I2C_TEST_default/components/sercom2.yml</itemPath>
+          <itemPath>I2C_TEST_default/components/nvmctrl.yml</itemPath>
           <itemPath>I2C_TEST_default/components/sercom3.yml</itemPath>
+          <itemPath>I2C_TEST_default/components/sercom5.yml</itemPath>
         </logicalFolder>
         <itemPath>I2C_TEST_default/mcc-config.mc4</itemPath>
       </logicalFolder>

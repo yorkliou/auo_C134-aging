@@ -108,7 +108,24 @@ extern "C" {
     // *****************************************************************************
     // *****************************************************************************
     void Initialization_code(void);
-    void pattern_switch(bool is_last_switch);
+    // Restart-check record (RAM only, read with RREC). One cell per white-pattern check.
+    // ibl: IBL x10 (33 = 3.3A); pg3 / pg1: 0 = no data, 1 = High, 2 = Low; rst: restarts done in that check (0~3)
+    typedef struct {
+        uint8_t ibl;
+        uint8_t pg3;
+        uint8_t pg1;
+        uint8_t rst;
+    } RestartRec;
+    #define REC_STAGE_A_CYCLES   240U    // cycle 0~239: 2 rounds per cycle
+    #define REC_TOTAL_CYCLES     360U    // cycle 240~359: 3 rounds per cycle
+    #define REC_ENTRIES          (REC_STAGE_A_CYCLES * 2U + (REC_TOTAL_CYCLES - REC_STAGE_A_CYCLES) * 3U)
+    #define REC_ROUND_STBY       0xFFU   // round number used by the STANDBY loop
+    extern RestartRec restart_rec[REC_ENTRIES];
+    extern RestartRec stby_rec;          // latest STANDBY check only
+    RestartRec* Restart_Rec_Cell(uint16_t idx, uint8_t round);
+    void Restart_Rec_Clear(void);
+
+    void pattern_switch(uint8_t round, bool is_last_switch);
     uint32_t GetTimeMs(void);
     void Panel_InitializeBrightness(void);
     void First_Cycle(void);    
@@ -145,10 +162,14 @@ extern "C" {
     void Flash_Read_MultiBytes(uint32_t addr, uint8_t* buffer, uint16_t length);
     void Flash_Write_Current_Record(uint16_t current_index, uint8_t* packed);
     void Write_DP_Error_To_Flash(void);
+    uint8_t Read_DP_Error_Filter_DTC(uint8_t pins);
     void Generic_Read_RTQ6749(uint8_t ucCommand, uint8_t ucDataNumber);
     uint8_t Read_PF_Results(void);
     void Write_Power_Fault_To_Flash(void);
      void PowerOn_Seq(void) ;
+    void Retry_Display_Init_Process(void);
+    void Display_Init(void);
+    void Check_Current_And_Reset_Display(uint8_t round);
     /*  A brief description of a section can be given directly below the section
         banner.
      */
